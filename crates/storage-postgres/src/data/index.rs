@@ -63,36 +63,49 @@ const INDEXES_AS_JSON: &str = "(SELECT COALESCE(jsonb_agg(to_jsonb(i)), '[]'::js
                   propagation_delay_ms \
            FROM indexes WHERE table_id = $1) i)";
 
-/// Both index families a write has to maintain, read in one catalog statement.
+/// What one catalog statement tells a write about a table's indexes.
+pub(crate) struct WritePathIndexes {
+    pub(super) indexes: Vec<IndexMeta>,
+    pub(super) vector_metas: Vec<(extenddb_storage::vector_lifecycle::VectorIndexMeta, String)>,
+    /// System default propagation delay in milliseconds; `0` means synchronous.
+    pub(super) sys_delay: u64,
+}
+
+/// Both index families a write has to maintain, and the system propagation
+/// delay, read in one catalog statement.
 ///
-/// One round trip for both families rather than one each, because every write
-/// takes this path and a table with no index at all still pays for the
-/// statements, not the rows. Also the single place the two reads happen
-/// together, so the six write sites cannot end up disagreeing about which
-/// membership they saw.
+/// One round trip rather than one per family plus one for the setting, because
+/// every write takes this path and a table with no index at all still pays for
+/// the statements, not the rows. The delay is read live, in the same statement,
+/// so an out-of-process `extenddb settings set` applies to the next write. Also
+/// the single place the reads happen together, so the six write sites cannot
+/// end up disagreeing about which membership they saw.
 pub(crate) async fn fetch_write_path_indexes(
     table_id: &str,
     pool: &sqlx::PgPool,
-) -> Result<
-    (
-        Vec<IndexMeta>,
-        Vec<(extenddb_storage::vector_lifecycle::VectorIndexMeta, String)>,
-    ),
-    StorageError,
-> {
+) -> Result<WritePathIndexes, StorageError> {
     let sql = format!(
-        "SELECT {INDEXES_AS_JSON}, {}",
-        crate::data::vector_index::VECTOR_INDEXES_AS_JSON
+        "SELECT {INDEXES_AS_JSON}, {}, ({})",
+        crate::data::vector_index::VECTOR_INDEXES_AS_JSON,
+        crate::INDEX_PROPAGATION_DELAY_QUERY
     );
-    let (indexes, vectors): (serde_json::Value, serde_json::Value) = sqlx::query_as(&sql)
-        .bind(table_id)
-        .fetch_one(pool)
-        .await
-        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    let (indexes, vectors, delay): (serde_json::Value, serde_json::Value, Option<String>) =
+        sqlx::query_as(&sql)
+            .bind(table_id)
+            .fetch_one(pool)
+            .await
+            .map_err(|e| StorageError::Internal(e.to_string()))?;
     let indexes: Vec<IndexMeta> = serde_json::from_value(indexes)
         .map_err(|e| StorageError::Internal(format!("indexes row: {e}")))?;
     let vector_metas = crate::data::vector_index::decode_vector_index_rows(vectors)?;
-    Ok((indexes, vector_metas))
+    let sys_delay = delay
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(crate::DEFAULT_INDEX_PROPAGATION_DELAY_MS);
+    Ok(WritePathIndexes {
+        indexes,
+        vector_metas,
+        sys_delay,
+    })
 }
 
 /// Project an item according to an index's projection configuration.
