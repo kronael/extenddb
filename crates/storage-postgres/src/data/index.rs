@@ -41,6 +41,10 @@ pub(crate) fn sqlstate_message(e: &sqlx::Error) -> String {
 }
 
 /// Metadata for a single index, used during write-path GSI/LSI sync.
+///
+/// Decoded from the `indexes` row rendered as a JSON object by
+/// [`INDEXES_AS_JSON`], so the field names are the catalog column names.
+#[derive(serde::Deserialize)]
 pub(crate) struct IndexMeta {
     pub(super) index_id: String,
     pub(super) index_name: String,
@@ -52,12 +56,20 @@ pub(crate) struct IndexMeta {
     pub(super) propagation_delay_ms: Option<i32>,
 }
 
-/// Both index families a write has to maintain, read in one catalog visit.
+/// The `indexes` rows of table `$1` as one JSON array, for use as a column of a
+/// larger statement.
+const INDEXES_AS_JSON: &str = "(SELECT COALESCE(jsonb_agg(to_jsonb(i)), '[]'::jsonb) \
+     FROM (SELECT index_id, index_name, index_type, key_schema, projection, \
+                  propagation_delay_ms \
+           FROM indexes WHERE table_id = $1) i)";
+
+/// Both index families a write has to maintain, read in one catalog statement.
 ///
-/// One acquired connection for both statements rather than two trips through the
-/// pool, because every write takes this path and most tables have no vector index
-/// at all. Also the single place the two reads are ordered together, so the six
-/// write sites cannot end up disagreeing about which membership they saw.
+/// One round trip for both families rather than one each, because every write
+/// takes this path and a table with no index at all still pays for the
+/// statements, not the rows. Also the single place the two reads happen
+/// together, so the six write sites cannot end up disagreeing about which
+/// membership they saw.
 pub(crate) async fn fetch_write_path_indexes(
     table_id: &str,
     pool: &sqlx::PgPool,
@@ -68,48 +80,19 @@ pub(crate) async fn fetch_write_path_indexes(
     ),
     StorageError,
 > {
-    let mut conn = pool
-        .acquire()
+    let sql = format!(
+        "SELECT {INDEXES_AS_JSON}, {}",
+        crate::data::vector_index::VECTOR_INDEXES_AS_JSON
+    );
+    let (indexes, vectors): (serde_json::Value, serde_json::Value) = sqlx::query_as(&sql)
+        .bind(table_id)
+        .fetch_one(pool)
         .await
         .map_err(|e| StorageError::Internal(e.to_string()))?;
-    let indexes = fetch_indexes_for_table(table_id, &mut *conn).await?;
-    let vector_metas =
-        crate::data::vector_index::fetch_vector_indexes_for_table(&mut *conn, table_id).await?;
+    let indexes: Vec<IndexMeta> = serde_json::from_value(indexes)
+        .map_err(|e| StorageError::Internal(format!("indexes row: {e}")))?;
+    let vector_metas = crate::data::vector_index::decode_vector_index_rows(vectors)?;
     Ok((indexes, vector_metas))
-}
-
-/// Fetch all index metadata for a table from the catalog.
-pub(crate) async fn fetch_indexes_for_table<'e, E>(
-    table_id: &str,
-    executor: E,
-) -> Result<Vec<IndexMeta>, StorageError>
-where
-    E: sqlx::PgExecutor<'e>,
-{
-    let rows: Vec<(String, String, String, serde_json::Value, serde_json::Value, Option<i32>)> = sqlx::query_as(
-        "SELECT index_id, index_name, index_type, key_schema, projection, propagation_delay_ms FROM indexes WHERE table_id = $1",
-    )
-    .bind(table_id)
-    .fetch_all(executor)
-    .await
-    .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-    rows.into_iter()
-        .map(|(id, index_name, idx_type, ks_json, proj_json, delay)| {
-            let key_schema: Vec<KeySchemaElement> = serde_json::from_value(ks_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            let projection: Projection = serde_json::from_value(proj_json)
-                .map_err(|e| StorageError::Internal(e.to_string()))?;
-            Ok(IndexMeta {
-                index_id: id,
-                index_name,
-                index_type: idx_type,
-                key_schema,
-                projection,
-                propagation_delay_ms: delay,
-            })
-        })
-        .collect()
 }
 
 /// Project an item according to an index's projection configuration.
