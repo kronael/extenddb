@@ -396,6 +396,14 @@ class ManagementClient:
 
     # -- Cache (admin break-glass) --
 
+    def auth_cache_metrics(self) -> requests.Response:
+        """GET /management/auth-cache-metrics."""
+        return requests.get(
+            f"{self.base_url}/auth-cache-metrics",
+            auth=self.admin_auth,
+            timeout=self.timeout, verify=self.verify,
+        )
+
     def invalidate_cache(
         self,
         scope: str,

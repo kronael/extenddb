@@ -75,8 +75,7 @@ pub async fn handle_transact_get_items(
     let mut key_infos = Vec::with_capacity(input.transact_items.len());
     for tgi in &input.transact_items {
         let key_info = ctx
-            .storage
-            .table_key_info(&ctx.account_id, &tgi.get.table_name)
+            .table_key_info(&tgi.get.table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
         // Key type validation is deferred to the storage layer so that
