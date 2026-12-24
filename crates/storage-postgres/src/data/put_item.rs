@@ -9,7 +9,9 @@ use extenddb_storage::StreamCapture;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::util::{composite_pk_to_text, parse_sk, pk_to_text, sk_column, sk_info};
 
-use super::index::{enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
+use super::index::{
+    WritePathIndexes, enqueue_async_indexes, fetch_write_path_indexes, sync_indexes,
+};
 use super::query::check_condition;
 use super::tx_helpers::write_stream_record_in_tx;
 use super::{data_table_name, json_to_item};
@@ -51,8 +53,11 @@ impl PostgresEngine {
         // also exactly the window the secondary indexes have, for the same reason
         // and with the same read: parity with a GSI is the bar, and the backfill
         // that publishes a new index is what covers writes older than it.
-        let (indexes, vector_metas) =
-            fetch_write_path_indexes(&key_info.table_id, &self.pool).await?;
+        let WritePathIndexes {
+            indexes,
+            vector_metas,
+            sys_delay,
+        } = fetch_write_path_indexes(&key_info.table_id, &self.pool).await?;
 
         // Index key attributes present in the item must match their declared
         // scalar type and be non-empty, matching real DynamoDB. This is up-front
@@ -73,17 +78,6 @@ impl PostgresEngine {
             )
             .map_err(|e| StorageError::Validation(e.to_string()))?;
         }
-
-        // Read whenever anything can propagate, secondary or vector. Gating this on
-        // the secondary set alone made a vector-only table ignore the configured
-        // delay and apply its vector index inline, while a TransactWriteItems on the
-        // same table read the delay unconditionally and enqueued: six write sites,
-        // two answers, on a setting the differences doc says covers both index kinds.
-        let sys_delay = if indexes.is_empty() && vector_metas.is_empty() {
-            0
-        } else {
-            self.index_propagation_delay().await
-        };
 
         // When there's a condition, return_old, indexes, or stream capture, we need a transaction
         let needs_tx = condition.is_some()

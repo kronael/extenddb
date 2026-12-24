@@ -164,12 +164,12 @@ pub struct PostgresConfig {
 /// data to live in different `PostgreSQL` databases (Bug 1, P54).
 /// Default GSI propagation delay (milliseconds) when the
 /// `index_propagation_delay_ms` setting is absent. Mirrors the value seeded by
-/// the catalog schema, and is the single definition used by both the live read
-/// on the write path and the background refresh worker.
+/// the catalog schema.
 pub(crate) const DEFAULT_INDEX_PROPAGATION_DELAY_MS: u64 = 10;
 
 /// Read the propagation-delay setting, preferring the canonical key and falling back
-/// to the pre-rename one.
+/// to the pre-rename one. A complete `SELECT` with `LIMIT 1`, so it also serves as
+/// a scalar subquery of the write path's catalog statement.
 ///
 /// A catalog created before the rename holds the operator's value under the old name,
 /// and the server refuses to start on a catalog-version mismatch rather than migrating,
@@ -192,11 +192,6 @@ pub struct PostgresEngine {
     pub(crate) control_plane_notify: Arc<tokio::sync::Notify>,
     /// D-4: Async GSI update queue. `None` until `start_gsi_workers()` is called.
     pub(crate) gsi_queue: Option<Arc<gsi_queue::GsiQueue>>,
-    /// P119: Cached GSI default propagation delay (milliseconds). Refreshed by
-    /// the background poller every 30s and re-warmed by `index_propagation_delay`.
-    /// This is only a fallback for when the live read fails; the write path
-    /// reads the setting live so a runtime change applies to the next write.
-    pub index_propagation_delay_cache: Arc<std::sync::atomic::AtomicU64>,
     /// Whether the data database has the pgvector extension, probed once at
     /// construction.
     ///
@@ -260,15 +255,6 @@ impl PostgresEngine {
             _ => pool.clone(),
         };
 
-        // P119: Read initial GSI propagation delay from settings table.
-        let initial_gsi_delay: u64 = sqlx::query_as::<_, (String,)>(INDEX_PROPAGATION_DELAY_QUERY)
-            .fetch_optional(&pool)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|(v,)| v.parse::<u64>().ok())
-            .unwrap_or(DEFAULT_INDEX_PROPAGATION_DELAY_MS);
-
         // Probe the pgvector extension once, on the data database, where vector
         // data tables live. Logged at startup either way so an operator can see
         // which answer this process is serving without reading the catalog.
@@ -290,9 +276,6 @@ impl PostgresEngine {
             max_item_size_bytes: config.max_item_size_bytes,
             control_plane_notify: Arc::new(tokio::sync::Notify::new()),
             gsi_queue: None,
-            index_propagation_delay_cache: Arc::new(std::sync::atomic::AtomicU64::new(
-                initial_gsi_delay,
-            )),
             vector_capable,
         })
     }
@@ -302,38 +285,6 @@ impl PostgresEngine {
     /// Must be called after construction, before serving requests.
     /// Returns `&Self` for chaining.
     #[must_use]
-    /// Current GSI propagation delay (ms); `0` means synchronous.
-    ///
-    /// Reads the `index_propagation_delay_ms` setting live from the catalog so an
-    /// out-of-process change (`extenddb settings set`) applies to the next write
-    /// rather than up to 30 s later when the poll worker refreshes the cache.
-    /// Callers skip this entirely for tables with no secondary indexes, so a
-    /// table that cannot propagate pays nothing.
-    ///
-    /// On a read error the cached value is used and the error is logged, so a
-    /// degraded catalog serves a stale delay loudly rather than silently. On
-    /// success the cache is re-warmed, keeping the fallback fresh.
-    pub(crate) async fn index_propagation_delay(&self) -> u64 {
-        use std::sync::atomic::Ordering;
-        let live = sqlx::query_as::<_, (String,)>(INDEX_PROPAGATION_DELAY_QUERY)
-            .fetch_optional(&self.pool)
-            .await;
-        match live {
-            Ok(row) => {
-                let ms = row
-                    .and_then(|(v,)| v.parse::<u64>().ok())
-                    .unwrap_or(DEFAULT_INDEX_PROPAGATION_DELAY_MS);
-                self.index_propagation_delay_cache
-                    .store(ms, Ordering::Relaxed);
-                ms
-            }
-            Err(e) => {
-                tracing::debug!("index_propagation_delay: live read failed, using cache: {e:?}");
-                self.index_propagation_delay_cache.load(Ordering::Relaxed)
-            }
-        }
-    }
-
     pub fn start_gsi_workers(mut self) -> Self {
         self.gsi_queue = Some(gsi_queue::GsiQueue::spawn(self.data_pool.clone()));
         self
@@ -519,7 +470,6 @@ use extenddb_storage::server_components::{BackendError, ServerComponents};
 struct PostgresRuntimeHooks {
     engine: Arc<PostgresEngine>,
     control_plane_notify: Arc<tokio::sync::Notify>,
-    index_propagation_delay_cache: Arc<std::sync::atomic::AtomicU64>,
     data_db_name: String,
 }
 
@@ -592,14 +542,6 @@ impl ServerRuntimeHooks for PostgresRuntimeHooks {
             workers::pool_metrics_worker(catalog_pool, data_pool, metrics, token).await;
         });
 
-        // 8. GSI delay poller
-        let catalog_store_for_gsi = ctx.catalog_store.clone();
-        let gsi_delay = self.index_propagation_delay_cache.clone();
-        let token = ctx.shutdown.clone();
-        let gsi_poller = tokio::spawn(async move {
-            workers::poll_gsi_delay(catalog_store_for_gsi, gsi_delay, token).await;
-        });
-
         vec![
             control_plane,
             table_size,
@@ -608,7 +550,6 @@ impl ServerRuntimeHooks for PostgresRuntimeHooks {
             ttl,
             vector_builds,
             pool_metrics,
-            gsi_poller,
         ]
     }
 
@@ -688,7 +629,6 @@ fn server_components_factory(
 
         // Get references to fields we need before wrapping
         let control_plane_notify = engine.control_plane_notify.clone();
-        let index_propagation_delay_cache = engine.index_propagation_delay_cache.clone();
 
         // Wrap engine in Arc
         let engine = Arc::new(engine);
@@ -745,7 +685,6 @@ fn server_components_factory(
         let runtime_hooks = Box::new(PostgresRuntimeHooks {
             engine: engine.clone(),
             control_plane_notify,
-            index_propagation_delay_cache,
             data_db_name,
         });
 

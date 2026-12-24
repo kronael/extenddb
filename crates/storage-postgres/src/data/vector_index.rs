@@ -42,13 +42,72 @@ use pgvector::Vector;
 
 use super::{all_sort_key_info, vector_table_name};
 
-/// Read the vector index metadata for a table from the catalog.
+/// The `vector_indexes` rows of table `$1` as one JSON array, for use as a
+/// column of a larger statement.
 ///
 /// Every field the write path needs, including the index id that names the data
-/// table, which is exactly what the cached `TableKeyInfo` cannot supply.
-///
-/// Returns the rows with their status, because the status decides inline versus
-/// enqueue and only this read can see it.
+/// table, which is exactly what the cached `TableKeyInfo` cannot supply, and the
+/// status, because it decides inline versus enqueue and only this read can see it.
+pub(crate) const VECTOR_INDEXES_AS_JSON: &str = "(SELECT COALESCE(\
+     jsonb_agg(to_jsonb(v) ORDER BY v.index_name), '[]'::jsonb) \
+     FROM (SELECT index_id, index_name, dimensions, vector_attribute, search_schema, \
+                  projection, index_status \
+           FROM vector_indexes WHERE table_id = $1) v)";
+
+/// One element of [`VECTOR_INDEXES_AS_JSON`]; the field names are the catalog
+/// column names.
+#[derive(serde::Deserialize)]
+struct VectorIndexWriteRow {
+    index_id: String,
+    dimensions: i32,
+    vector_attribute: extenddb_core::types::VectorAttribute,
+    search_schema: Option<Vec<extenddb_core::types::SearchSchemaElement>>,
+    projection: extenddb_core::types::Projection,
+    index_status: String,
+}
+
+impl VectorIndexWriteRow {
+    fn into_meta(self) -> Result<(VectorIndexMeta, String), StorageError> {
+        let search_schema = self.search_schema.unwrap_or_default();
+        let hash_attribute_name = search_schema
+            .iter()
+            .find(|e| e.element_type == extenddb_core::types::SearchSchemaElementType::Hash)
+            .map(|e| e.attribute_name.clone());
+        let dimensions = usize::try_from(self.dimensions).map_err(|_| {
+            StorageError::Internal(format!(
+                "vector dimensions out of range: {}",
+                self.dimensions
+            ))
+        })?;
+        Ok((
+            VectorIndexMeta {
+                index_id: self.index_id,
+                dimensions,
+                vector_attribute_name: self.vector_attribute.attribute_name,
+                projection: self.projection,
+                hash_attribute_name,
+                search_schema_attribute_names: search_schema
+                    .iter()
+                    .map(|e| e.attribute_name.clone())
+                    .collect(),
+            },
+            self.index_status,
+        ))
+    }
+}
+
+/// Decode the array [`VECTOR_INDEXES_AS_JSON`] selected.
+pub(crate) fn decode_vector_index_rows(
+    rows: serde_json::Value,
+) -> Result<Vec<(VectorIndexMeta, String)>, StorageError> {
+    let rows: Vec<VectorIndexWriteRow> = serde_json::from_value(rows)
+        .map_err(|e| StorageError::Internal(format!("vector_indexes row: {e}")))?;
+    rows.into_iter()
+        .map(VectorIndexWriteRow::into_meta)
+        .collect()
+}
+
+/// Read the vector index metadata for a table from the catalog.
 pub(crate) async fn fetch_vector_indexes_for_table<'e, E>(
     catalog: E,
     table_id: &str,
@@ -56,55 +115,12 @@ pub(crate) async fn fetch_vector_indexes_for_table<'e, E>(
 where
     E: sqlx::PgExecutor<'e>,
 {
-    let rows: Vec<(
-        String,
-        i32,
-        serde_json::Value,
-        Option<serde_json::Value>,
-        serde_json::Value,
-        String,
-    )> = sqlx::query_as(
-        "SELECT index_id, dimensions, vector_attribute, search_schema, projection, index_status \
-         FROM vector_indexes WHERE table_id = $1 ORDER BY index_name",
-    )
-    .bind(table_id)
-    .fetch_all(catalog)
-    .await
-    .map_err(|e| StorageError::Internal(e.to_string()))?;
-
-    let mut out = Vec::with_capacity(rows.len());
-    for (index_id, dimensions, vector_attribute, search_schema, projection, index_status) in rows {
-        let attr: extenddb_core::types::VectorAttribute = serde_json::from_value(vector_attribute)
-            .map_err(|e| StorageError::Internal(format!("vector_attribute: {e}")))?;
-        let search_schema: Vec<extenddb_core::types::SearchSchemaElement> = match search_schema {
-            Some(value) => serde_json::from_value(value)
-                .map_err(|e| StorageError::Internal(format!("vector search_schema: {e}")))?,
-            None => Vec::new(),
-        };
-        let projection: extenddb_core::types::Projection = serde_json::from_value(projection)
-            .map_err(|e| StorageError::Internal(format!("vector projection: {e}")))?;
-        let hash_attribute_name = search_schema
-            .iter()
-            .find(|e| e.element_type == extenddb_core::types::SearchSchemaElementType::Hash)
-            .map(|e| e.attribute_name.clone());
-        out.push((
-            VectorIndexMeta {
-                index_id,
-                dimensions: usize::try_from(dimensions).map_err(|_| {
-                    StorageError::Internal(format!("vector dimensions out of range: {dimensions}"))
-                })?,
-                vector_attribute_name: attr.attribute_name,
-                projection,
-                hash_attribute_name,
-                search_schema_attribute_names: search_schema
-                    .iter()
-                    .map(|e| e.attribute_name.clone())
-                    .collect(),
-            },
-            index_status,
-        ));
-    }
-    Ok(out)
+    let (rows,): (serde_json::Value,) = sqlx::query_as(&format!("SELECT {VECTOR_INDEXES_AS_JSON}"))
+        .bind(table_id)
+        .fetch_one(catalog)
+        .await
+        .map_err(|e| StorageError::Internal(e.to_string()))?;
+    decode_vector_index_rows(rows)
 }
 
 /// The base table's key columns for a vector data table, in insert order.

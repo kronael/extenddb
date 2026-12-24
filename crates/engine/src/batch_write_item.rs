@@ -113,8 +113,7 @@ pub async fn handle_batch_write_item(
 
     for (table_name, reqs) in &input.request_items {
         let key_info = ctx
-            .storage
-            .table_key_info(&ctx.account_id, table_name)
+            .table_key_info(table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
 

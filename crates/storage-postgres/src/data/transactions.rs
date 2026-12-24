@@ -13,7 +13,9 @@ use extenddb_core::validation;
 use extenddb_storage::error::StorageError;
 use extenddb_storage::{IdempotencyKey, TransactGetOp, TransactWriteOp};
 
-use super::index::{IndexMeta, enqueue_async_indexes, fetch_write_path_indexes, sync_indexes};
+use super::index::{
+    IndexMeta, WritePathIndexes, enqueue_async_indexes, fetch_write_path_indexes, sync_indexes,
+};
 use super::tx_helpers::{
     check_idempotency_token_in_tx, delete_item_in_tx, fetch_item_for_update, fetch_item_in_tx,
     insert_item_if_absent_in_tx, upsert_item_in_tx, write_stream_record_in_tx,
@@ -83,25 +85,28 @@ impl PostgresEngine {
         // and from the catalog rather than from the cached key info: a cached empty
         // set would make a transaction skip an index another request has just
         // created. One read per table also keeps a multi-op transaction from
-        // re-asking for the same answer.
+        // re-asking for the same answer. The system delay rides on every one of
+        // these reads; the transaction applies the last one it saw.
         let mut table_indexes: HashMap<String, Vec<IndexMeta>> = HashMap::new();
         let mut table_vector_metas: HashMap<
             String,
             Vec<(extenddb_storage::vector_lifecycle::VectorIndexMeta, String)>,
         > = HashMap::new();
+        let mut sys_delay = crate::DEFAULT_INDEX_PROPAGATION_DELAY_MS;
         for op in ops {
             let name = transact_op_table_name(op);
             if !table_indexes.contains_key(name) {
                 let tid = transact_op_table_id(op);
-                let (indexes, vector_metas) = fetch_write_path_indexes(tid, &self.pool).await?;
+                let WritePathIndexes {
+                    indexes,
+                    vector_metas,
+                    sys_delay: delay,
+                } = fetch_write_path_indexes(tid, &self.pool).await?;
                 table_indexes.insert(name.to_owned(), indexes);
                 table_vector_metas.insert(name.to_owned(), vector_metas);
+                sys_delay = delay;
             }
         }
-
-        // D-4: Read the system default delay live (P119), so a runtime change
-        // applies to this transaction rather than up to 30 s later.
-        let sys_delay = self.index_propagation_delay().await;
 
         let mut tx = self
             .data_pool
