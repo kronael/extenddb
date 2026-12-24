@@ -364,8 +364,7 @@ async fn prepare_write_op(
 ) -> Result<PreparedOp, DynamoDbError> {
     if let Some(put) = &twi.put {
         let key_info = ctx
-            .storage
-            .table_key_info(&ctx.account_id, &put.table_name)
+            .table_key_info(&put.table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
         validate_item_nesting_depth(&put.item)?;
@@ -418,8 +417,7 @@ async fn prepare_write_op(
 
     if let Some(del) = &twi.delete {
         let key_info = ctx
-            .storage
-            .table_key_info(&ctx.account_id, &del.table_name)
+            .table_key_info(&del.table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
         // Empty or oversize key values are up-front input validation in
@@ -470,8 +468,7 @@ async fn prepare_write_op(
 
     if let Some(upd) = &twi.update {
         let key_info = ctx
-            .storage
-            .table_key_info(&ctx.account_id, &upd.table_name)
+            .table_key_info(&upd.table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
         // Empty or oversize key values are up-front input validation in
@@ -541,8 +538,7 @@ async fn prepare_write_op(
 
     if let Some(cc) = &twi.condition_check {
         let key_info = ctx
-            .storage
-            .table_key_info(&ctx.account_id, &cc.table_name)
+            .table_key_info(&cc.table_name)
             .await
             .map_err(storage_err_to_dynamo)?;
         // Empty or oversize key values are up-front input validation in

@@ -424,3 +424,84 @@ def test_delete_table_invalidates_table_key_info_cache(
     with pytest.raises(ClientError) as exc:
         ddb.describe_table(TableName=table_name)
     assert "ResourceNotFound" in str(exc.value)
+
+
+def test_batch_and_transact_read_table_key_info_from_the_cache(
+    auth_env, mgmt, account_id, user
+):
+    """Batch and transact handlers resolve TableKeyInfo through the SWR cache.
+
+    Each sub-operation of a batch or transact request needs the target table's
+    key info. Served from the cache, a warm request adds no catalog roundtrip:
+    the counters move on hits, not on misses.
+    """
+    endpoint, _, _ = auth_env
+    resp = mgmt.create_access_key(account_id, user)
+    creds = resp.json()
+    ddb = _ddb_client(endpoint, creds["access_key_id"], creds["secret_access_key"])
+    _put_allow_policy(mgmt, account_id, user, "dynamodb:*")
+
+    metrics = mgmt.auth_cache_metrics()
+    assert metrics.status_code == 200, metrics.text
+    if metrics.json()["table_key_info"]["pass_through"]:
+        pytest.skip("auth.cache.enabled = false — the cache is bypassed by design")
+
+    table_name = f"cache-bt-{uuid.uuid4().hex[:8]}"
+    ddb.create_table(
+        TableName=table_name,
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}],
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}],
+        BillingMode="PAY_PER_REQUEST",
+    )
+    wait_for_active(ddb, table_name)
+
+    def item(key: str) -> dict:
+        return {"pk": {"S": key}, "v": {"N": "1"}}
+
+    # Warm the entry: the first lookup after CreateTable's invalidation misses.
+    ddb.transact_write_items(
+        TransactItems=[{"Put": {"TableName": table_name, "Item": item("warm")}}]
+    )
+
+    def counters():
+        snap = mgmt.auth_cache_metrics()
+        assert snap.status_code == 200, snap.text
+        return snap.json()["table_key_info"]
+
+    before = counters()
+
+    ddb.transact_write_items(
+        TransactItems=[
+            {"Put": {"TableName": table_name, "Item": item("t1")}},
+            {"Put": {"TableName": table_name, "Item": item("t2")}},
+        ]
+    )
+    ddb.batch_write_item(
+        RequestItems={
+            table_name: [
+                {"PutRequest": {"Item": item("b1")}},
+                {"PutRequest": {"Item": item("b2")}},
+            ]
+        }
+    )
+    ddb.transact_get_items(
+        TransactItems=[
+            {"Get": {"TableName": table_name, "Key": {"pk": {"S": "t1"}}}},
+            {"Get": {"TableName": table_name, "Key": {"pk": {"S": "t2"}}}},
+        ]
+    )
+    ddb.batch_get_item(RequestItems={table_name: {"Keys": [{"pk": {"S": "b1"}}]}})
+
+    after = counters()
+
+    # A stale-but-usable entry is served from memory too, so both counters
+    # count as "no catalog roundtrip". One served lookup per request is the
+    # floor; the handlers issue one per sub-operation.
+    served = (after["hits"] - before["hits"]) + (
+        after["stale_hits"] - before["stale_hits"]
+    )
+    assert served >= 4, f"expected the four requests to be served from the cache: {served}"
+    assert after["misses"] == before["misses"], "a warm batch/transact hit the catalog"
+
+    ddb.delete_table(TableName=table_name)
+    wait_for_deleted(ddb, table_name)
